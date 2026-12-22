@@ -1,304 +1,434 @@
 ﻿# ==============================
 # Update-Warp-RU.ps1
-# Автозапуск WireGuard WARP-RU при старте Windows
+# Автозапуск и обновление WireGuard WARP-RU при подключении к сети
 # ==============================
 
 # ==============================
 # Настройки
 # ==============================
 
-$BaseConf     = "C:\WireGuardProject\warp-base.conf"
-$FinalConf    = "C:\WireGuardProject\warp-ru.conf"
-$PeerConf     = "C:\WireGuardProject\warp-peer.conf"
-$TempRU       = "C:\WireGuardProject\ru-new.txt"
-$LastRU       = "C:\WireGuardProject\ru-last.txt"
-$LogFile      = "C:\WireGuardProject\warp.log"
-$MaxLogLines  = 200
-$LastRunFile  = "C:\WireGuardProject\ru-last-run.txt"
-$TestHost     = "1.1.1.1"
-$TunnelName   = "warp-ru"
-#$ServiceName  = 'WireGuardTunnel$warp-ru'
-$WGDir        = "C:\Program Files\WireGuard"
-$ConfigsDir   = "$WGDir\Data\Configurations"
-$DpapiFile    = "$ConfigsDir\warp-ru.conf.dpapi"
-$WireGuardExe = "$WGDir\wireguard.exe"
-$WgExe        = "$WGDir\wg.exe"
+$ProjectDir       = "C:\WireGuardProject"
+$BaseConf         = "$ProjectDir\warp-base.conf"
+$FinalConf        = "$ProjectDir\warp-ru.conf"
+$TempRU           = "$ProjectDir\ru-new.txt"
+$LastRU           = "$ProjectDir\ru-last.txt"
+$LogFile          = "$ProjectDir\warp.log"
+$MaxLogLines      = 200
+$LastRunFile      = "$ProjectDir\ru-last-run.txt"
+$TestHosts        = @("1.1.1.1", "8.8.8.8")
+$TunnelName       = "warp-ru"
+$AltTunnelName    = "warp-Inet"
+$ServiceName      = 'WireGuardTunnel$warp-ru'
+$ProgramFiles64   = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$WGDir            = "$ProgramFiles64\WireGuard"
+$ConfigsDir       = "$WGDir\Data\Configurations"
+$DpapiFile        = "$ConfigsDir\$TunnelName.conf.dpapi"
+$WireGuardExe     = "$WGDir\wireguard.exe"
+$WgExe            = "$WGDir\wg.exe"
+$MinCidrCount     = 100
 
-$SourcesFile      = "C:\WireGuardProject\sources.txt"
-# URL будет задан после публикации проекта на GitHub
+$SourcesFile      = "$ProjectDir\sources.txt"
 $SourcesGitHubURL = "https://raw.githubusercontent.com/AlexandrVK/WireGuardProjectRu/main/sources.txt"
 
-# ==============================
-# Инициализация
-# ==============================
-
-Add-Type -AssemblyName System.Windows.Forms
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ==============================
-# Логирование
+# Вспомогательные функции
 # ==============================
 
 function Write-Log {
     param([string]$Text)
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - $Text"
-    Add-Content $LogFile $line -ErrorAction SilentlyContinue
+    if (Test-Path $ProjectDir) {
+        Add-Content -Path $LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+        $lines = Get-Content -Path $LogFile -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($lines -and $lines.Count -gt $MaxLogLines) {
+            $lines[-$MaxLogLines..-1] | Set-Content -Path $LogFile -Encoding UTF8 -ErrorAction SilentlyContinue
+        }
+    }
     Write-Host $line
-    $lines = Get-Content $LogFile -ErrorAction SilentlyContinue
-    if ($lines -and $lines.Count -gt $MaxLogLines) {
-        $lines[-$MaxLogLines..-1] | Set-Content $LogFile
+}
+
+function Test-IsInteractive {
+    try {
+        if (-not [Environment]::UserInteractive) { return $false }
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($identity -and $identity.User -and $identity.User.Value -eq "S-1-5-18") {
+            return $false
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Show-Error {
+    param([string]$Text)
+    if (Test-IsInteractive) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+            [System.Windows.Forms.MessageBox]::Show(
+                $Text, "WARP ошибка",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+        } catch {
+            Write-Log "Не удалось отобразить диалог ошибки: $_"
+        }
     }
 }
 
 function Exit-Success {
     param([string]$Reason)
     Write-Log $Reason
-    $today | Set-Content $LastRunFile -Encoding ASCII
+    $today | Set-Content -Path $LastRunFile -Encoding ASCII
     Write-Log "Дата запуска сохранена: $today"
-    $mutex.ReleaseMutex()
-    exit
+    exit 0
 }
 
-function Show-Error {
-    param([string]$Text)
-    [System.Windows.Forms.MessageBox]::Show(
-        $Text, "WARP ошибка",
-        [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]::Error
-    ) | Out-Null
+function Test-TunnelActive {
+    param([string]$Name)
+    if (-not (Test-Path $WgExe)) { return $false }
+    $out = & $WgExe show $Name 2>&1
+    return ($LASTEXITCODE -eq 0 -and (($out -join "`n") -match "interface:"))
 }
 
-# ==============================
-# ШАГ 1: Проверка предусловий
-# ==============================
-
-Write-Log "=== Запуск Update-Warp-RU ==="
-
-# Защита от запуска второй копии через именованный мьютекс
-$mutexName = "Global\WireGuardWarpRU"
-$mutex = New-Object System.Threading.Mutex($false, $mutexName)
-$mutexAcquired = $mutex.WaitOne(0)
-if (-not $mutexAcquired) {
-    Write-Log "Другая копия скрипта уже выполняется — выходим"
-    exit
-}
-
-# Проверка туннеля при каждом запуске — независимо от даты.
-# Если туннель не запущен — запускаем немедленно без обновления баз.
-# Обновление баз из интернета — только раз в сутки.
-$today = (Get-Date).ToString("yyyy-MM-dd")
-
-$_wgQuickCheck = & $WgExe show $TunnelName 2>&1
-$_tunnelUp = ($LASTEXITCODE -eq 0 -and ($_wgQuickCheck -match "interface"))
-
-if (Test-Path $LastRunFile) {
-    $lastRun = (Get-Content $LastRunFile -ErrorAction SilentlyContinue).Trim()
-    if ($lastRun -eq $today) {
-        if ($_tunnelUp) {
-            Write-Log "Скрипт уже выполнялся сегодня, туннель запущен — выходим"
-            $mutex.ReleaseMutex()
-            exit
-        } else {
-            Write-Log "Скрипт уже выполнялся сегодня, но туннель не запущен — восстанавливаем"
-            # Пропускаем обновление баз, переходим сразу к запуску туннеля
-            $SkipUpdate = $true
+function Test-InternetAvailable {
+    foreach ($h in $TestHosts) {
+        if (Test-Connection -ComputerName $h -Count 1 -Quiet -ErrorAction SilentlyContinue) {
+            return $true
         }
     }
+    return $false
 }
 
-if (-not (Get-Variable SkipUpdate -ErrorAction SilentlyContinue)) { $SkipUpdate = $false }
-
-if (-not (Test-Path $WireGuardExe)) {
-    Write-Log "WireGuard не установлен: $WireGuardExe"
-    Show-Error "WireGuard не установлен.`nЗапустите install.ps1 для первоначальной настройки."
-    $mutex.ReleaseMutex()
-    exit
-}
-
-if (-not (Test-Path $BaseConf)) {
-    Write-Log "Базовый конфиг не найден: $BaseConf"
-    Show-Error "Базовый конфиг не найден:`n$BaseConf`n`nЗапустите install.ps1 для первоначальной настройки."
-    $mutex.ReleaseMutex()
-    exit
-}
-
-# Проверяем WireGuardManager — без него не работает шифрование .conf в .dpapi
-# и туннель не отображается в GUI
-$mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
-if (-not $mgr) {
-    Write-Log "WireGuardManager не зарегистрирован — регистрируем..."
-    Start-Process $WireGuardExe -ArgumentList "/installmanagerservice" -WindowStyle Hidden -Wait
-    Start-Sleep -Seconds 2
-    $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
-}
-if ($mgr -and $mgr.Status -ne "Running") {
-    Write-Log "WireGuardManager остановлен — запускаем..."
-    Start-Service "WireGuardManager" -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
-}
-if (-not $mgr -or $mgr.Status -ne "Running") {
-    Write-Log "ОШИБКА: WireGuardManager не запустился"
-    Show-Error "Не удалось запустить службу WireGuard Manager.`nПопробуйте переустановить WireGuard."
-    $mutex.ReleaseMutex()
-    exit
-}
-Write-Log "WireGuardManager запущен — OK"
-
-# Папка Data\Configurations нужна для хранения .dpapi
-# Manager создаёт её сам при первом запуске, но на чистой установке может отсутствовать
-if (-not (Test-Path $ConfigsDir)) {
-    Write-Log "Папка $ConfigsDir не найдена — создаём..."
-    New-Item -ItemType Directory -Path $ConfigsDir -Force | Out-Null
-    Write-Log "Папка создана — OK"
-}
-
-Write-Log "Предусловия OK"
-
-# Если туннель упал, а обновление баз уже было сегодня — сразу запускаем туннель
-if ($SkipUpdate) {
-    Write-Log "Режим восстановления: пропускаем обновление баз, запускаем туннель"
-    $TunnelInstalled = (Test-Path $DpapiFile)
-    $TunnelRunning   = $false
-    if (-not $TunnelInstalled -and -not (Test-Path $FinalConf)) {
-        Write-Log "ОШИБКА: нет ни dpapi ни warp-ru.conf — невозможно восстановить туннель без обновления"
-        Show-Error "Туннель не установлен и конфиг отсутствует.`nЗапустите force.cmd для полного обновления."
-        $mutex.ReleaseMutex()
-        exit
+function Invoke-DownloadText {
+    param(
+        [string]$Url,
+        [int]$TimeoutMs = 15000
+    )
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
+    $req.UserAgent = "WireGuardProjectRu"
+    $resp = $null
+    $stream = $null
+    $reader = $null
+    try {
+        $resp = $req.GetResponse()
+        $stream = $resp.GetResponseStream()
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        return $reader.ReadToEnd()
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($resp)   { $resp.Dispose() }
     }
-    # Используем функцию Install-Tunnel — она определена ниже, поэтому вызываем через ScriptBlock
-    # Вместо этого дублируем минимальную логику запуска
-    $ConfDest = "$ConfigsDir\warp-ru.conf"
-    if (-not $TunnelInstalled) {
-        Write-Log "Копируем конфиг и ждём dpapi..."
-        Copy-Item $FinalConf $ConfDest -Force
-        $encrypted = $false
-        for ($i = 1; $i -le 30; $i++) {
-            Start-Sleep -Seconds 1
-            if ((Test-Path $DpapiFile) -and -not (Test-Path $ConfDest)) {
-                Write-Log "Конфиг зашифрован (через $i сек) — OK"
-                $encrypted = $true; break
+}
+
+function Get-ValidIpv4Cidrs {
+    param([string]$FilePath)
+    if (-not (Test-Path $FilePath)) { return @() }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($raw in (Get-Content -Path $FilePath -ErrorAction SilentlyContinue)) {
+        $t = $raw.Trim()
+        if ($t -match '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$') {
+            $o1 = [int]$Matches[1]; $o2 = [int]$Matches[2]
+            $o3 = [int]$Matches[3]; $o4 = [int]$Matches[4]
+            $prefix = [int]$Matches[5]
+            if ($o1 -le 255 -and $o2 -le 255 -and $o3 -le 255 -and $o4 -le 255 -and $prefix -le 32) {
+                if ($seen.Add($t)) {
+                    $result.Add($t)
+                }
             }
-            Write-Log "Ожидание dpapi... $i/30"
-        }
-        if (-not $encrypted) {
-            Show-Error "WireGuard Manager не обработал конфиг.`nПроверьте что служба WireGuardManager запущена."
-            $mutex.ReleaseMutex(); exit
         }
     }
-    Write-Log "Запускаем туннель..."
-    Start-Process $WireGuardExe -ArgumentList "/installtunnelservice `"$FinalConf`"" -WindowStyle Hidden -Wait
-    $restored = $false
+    return $result.ToArray()
+}
+
+function Ensure-WireGuardManager {
+    $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+    if (-not $mgr) {
+        Write-Log "WireGuardManager не зарегистрирован — регистрируем..."
+        $p = Start-Process $WireGuardExe -ArgumentList "/installmanagerservice" -WindowStyle Hidden -Wait -PassThru
+        Write-Log "/installmanagerservice завершён (код: $($p.ExitCode))"
+        Start-Sleep -Seconds 2
+        $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+    }
+    if ($mgr -and $mgr.Status -ne "Running") {
+        Write-Log "WireGuardManager остановлен — запускаем..."
+        Start-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+    }
+    if (-not $mgr -or $mgr.Status -ne "Running") {
+        Write-Log "ОШИБКА: WireGuardManager не запустился"
+        Show-Error "Не удалось запустить службу WireGuard Manager.`nПопробуйте переустановить WireGuard."
+        return $false
+    }
+    Write-Log "WireGuardManager запущен — OK"
+
+    if (-not (Test-Path $ConfigsDir)) {
+        Write-Log "Папка $ConfigsDir не найдена — создаём..."
+        New-Item -ItemType Directory -Path $ConfigsDir -Force | Out-Null
+        Write-Log "Папка создана — OK"
+    }
+    return $true
+}
+
+function Build-Config {
+    param(
+        [string]$SourceListPath,
+        [string]$OutputPath = $FinalConf
+    )
+    Write-Log "Генерация $OutputPath из $SourceListPath..."
+    $ruCidrs = @(Get-ValidIpv4Cidrs -FilePath $SourceListPath)
+    if ($ruCidrs.Count -lt $MinCidrCount) {
+        Write-Log "ОШИБКА: список $SourceListPath содержит слишком мало корректных CIDR-блоков ($($ruCidrs.Count) < $MinCidrCount)"
+        return $false
+    }
+
+    $baseLines = @(Get-Content -Path $BaseConf -ErrorAction SilentlyContinue)
+    $hasInterface = $false
+    $hasPeer = $false
+    foreach ($line in $baseLines) {
+        $t = $line.Trim()
+        if ($t -eq "[Interface]") { $hasInterface = $true }
+        if ($t -eq "[Peer]")      { $hasPeer = $true }
+    }
+    if (-not $hasInterface -or -not $hasPeer) {
+        Write-Log "ОШИБКА: $BaseConf повреждён (нет секции [Interface] или [Peer])"
+        return $false
+    }
+
+    # Извлекаем DNS IPv4 адреса из секции [Interface] warp-base.conf и добавляем как /32 в начало AllowedIPs
+    $dnsIPs = @()
+    $inInterface = $false
+    foreach ($line in $baseLines) {
+        $t = $line.Trim()
+        if ($t -eq "[Interface]") { $inInterface = $true; continue }
+        if ($t -match '^\[')      { $inInterface = $false }
+        if ($inInterface -and $t -match '^DNS\s*=\s*(.+)$') {
+            $Matches[1] -split "," | ForEach-Object {
+                $addr = $_.Trim()
+                if ($addr -match '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') {
+                    if ([int]$Matches[1] -le 255 -and [int]$Matches[2] -le 255 -and [int]$Matches[3] -le 255 -and [int]$Matches[4] -le 255) {
+                        $dnsCidr = "$addr/32"
+                        if ($dnsIPs -notcontains $dnsCidr) { $dnsIPs += $dnsCidr }
+                    }
+                }
+            }
+            break
+        }
+    }
+    if ($dnsIPs.Count -gt 0) { Write-Log "DNS в AllowedIPs: $($dnsIPs -join ', ')" }
+
+    # Объединяем DNS + RU CIDR без дубликатов
+    $allowedSet = New-Object 'System.Collections.Generic.HashSet[string]'
+    $allAllowed = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in ($dnsIPs + $ruCidrs)) {
+        if ($allowedSet.Add($entry)) {
+            $allAllowed.Add($entry)
+        }
+    }
+    $allowedLine = "AllowedIPs = " + ($allAllowed.ToArray() -join ", ")
+
+    # Формируем итоговый конфиг: вставляем AllowedIPs и PersistentKeepalive внутрь [Peer]
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    $inPeer = $false
+    $peerDone = $false
+    foreach ($line in $baseLines) {
+        $t = $line.Trim()
+        if ($t -eq "[Peer]") {
+            $inPeer = $true
+            $out.Add($line)
+            continue
+        }
+        if ($inPeer -and $t -match '^\[') {
+            if (-not $peerDone) {
+                $out.Add($allowedLine)
+                $out.Add("PersistentKeepalive = 25")
+                $peerDone = $true
+            }
+            $inPeer = $false
+        }
+        if ($inPeer -and ($t -match '^AllowedIPs\s*=' -or $t -match '^PersistentKeepalive\s*=')) {
+            continue
+        }
+        $out.Add($line)
+    }
+    if ($inPeer -and -not $peerDone) {
+        $out.Add($allowedLine)
+        $out.Add("PersistentKeepalive = 25")
+    }
+
+    $tmpOut = "$OutputPath.tmp"
+    $out.ToArray() | Set-Content -Path $tmpOut -Encoding ASCII
+    Move-Item -Path $tmpOut -Destination $OutputPath -Force
+    Write-Log "Конфиг сгенерирован: $($ruCidrs.Count) RU блоков (+ $($dnsIPs.Count) DNS)"
+    return $true
+}
+
+function Stop-TunnelService {
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $active = Test-TunnelActive -Name $TunnelName
+    if (-not $svc -and -not $active) {
+        return $true
+    }
+
+    Write-Log "Останавливаем и удаляем службу туннеля $TunnelName..."
+    $p = Start-Process $WireGuardExe -ArgumentList "/uninstalltunnelservice $TunnelName" -WindowStyle Hidden -Wait -PassThru
+    Write-Log "/uninstalltunnelservice завершён (код: $($p.ExitCode))"
+
     for ($i = 1; $i -le 30; $i++) {
         Start-Sleep -Seconds 1
-        $chk = & $WgExe show $TunnelName 2>&1
-        if ($LASTEXITCODE -eq 0 -and ($chk -match "interface")) {
-            Write-Log "Туннель восстановлен (через $i сек) — OK"
-            $restored = $true; break
+        $svcStill = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        $stillActive = Test-TunnelActive -Name $TunnelName
+        if (-not $svcStill -and -not $stillActive) {
+            Write-Log "Служба туннеля остановлена (через $i сек) — OK"
+            return $true
         }
-        Write-Log "Ожидание туннеля... $i/30"
+        Write-Log "Ожидание остановки туннеля... $i/30"
     }
-    if (-not $restored) {
-        Show-Error "Туннель не запустился.`nПроверьте warp.log для деталей."
-        $mutex.ReleaseMutex(); exit
-    }
-    # Дату не обновляем — полный цикл ещё не выполнялся
-    $mutex.ReleaseMutex()
-    exit
+
+    Write-Log "ОШИБКА: не удалось остановить службу туннеля $TunnelName за 30 сек"
+    return $false
 }
 
-# ==============================
-# ШАГ 2: Ожидание интернета
-# ==============================
+function Sync-DpapiConfig {
+    param(
+        [string]$SourceConfPath,
+        [bool]$ForceReplace = $false
+    )
+    $confDest = "$ConfigsDir\$TunnelName.conf"
 
-# Ждём интернет — без диалогов (запускается от SYSTEM, нет сессии пользователя)
-# Таймаут 5 минут (300 сек), проверка каждые 5 сек
-$internetWait = 0
-while (-not (Test-Connection -ComputerName $TestHost -Count 1 -Quiet)) {
-    if ($internetWait -ge 300) {
-        Write-Log "Интернет не появился за 5 минут — выходим"
-        $mutex.ReleaseMutex()
-        exit
+    if (-not $ForceReplace -and (Test-Path $DpapiFile)) {
+        Write-Log "  [1/2] Файл dpapi уже существует — обновление dpapi не требуется"
+        return $true
     }
-    Write-Log "Нет интернета, ждём... ($internetWait сек)"
-    Start-Sleep -Seconds 5
-    $internetWait += 5
+
+    # Удаляем старый dpapi, иначе WireGuardManager (MigrateUnencryptedConfigs) может не перезаписать его
+    if (Test-Path $DpapiFile) {
+        Write-Log "  [1/2] Удаляем устаревший $DpapiFile..."
+        Remove-Item -Path $DpapiFile -Force -ErrorAction Stop
+    }
+    if (Test-Path $confDest) {
+        Remove-Item -Path $confDest -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Log "  [1/2] Копируем $SourceConfPath в $ConfigsDir для шифрования..."
+    Copy-Item -Path $SourceConfPath -Destination $confDest -Force
+
+    Write-Log "  [1/2] Ждём шифрования конфига службой WireGuardManager..."
+    for ($i = 1; $i -le 30; $i++) {
+        Start-Sleep -Seconds 1
+        $dpapiExists = Test-Path $DpapiFile
+        $confExists  = Test-Path $confDest
+        if ($dpapiExists -and -not $confExists) {
+            Write-Log "  [1/2] Конфиг зашифрован в dpapi (через $i сек) — OK"
+            return $true
+        }
+        if ($i -eq 10 -and $confExists) {
+            Write-Log "  [1/2] Manager ещё не подхватил конфиг — перезапускаем WireGuardManager..."
+            Restart-Service -Name "WireGuardManager" -Force -ErrorAction SilentlyContinue
+        }
+        Write-Log "  [1/2] Ожидание dpapi... $i/30 (dpapi=$dpapiExists, conf=$confExists)"
+    }
+
+    # Не оставляем незашифрованный конфиг с приватным ключом в папке WireGuard
+    Remove-Item -Path $confDest -Force -ErrorAction SilentlyContinue
+    Write-Log "ОШИБКА: WireGuardManager не зашифровал конфиг за 30 сек"
+    Show-Error "WireGuard Manager не обработал конфиг.`nПроверьте что служба WireGuardManager запущена."
+    return $false
 }
 
-Write-Log "Интернет доступен"
+function Start-TunnelService {
+    # Если служба осталась в SCM в остановленном состоянии — удаляем перед повторной установкой
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        Write-Log "  [2/2] Обнаружена существующая служба $ServiceName — очищаем перед запуском..."
+        if (-not (Stop-TunnelService)) {
+            Show-Error "Не удалось очистить существующую службу туннеля $TunnelName."
+            return $false
+        }
+    }
 
-# ==============================
-# ШАГ 3: Синхронизация sources.txt с GitHub
-# ==============================
+    if (-not (Test-Path $DpapiFile)) {
+        Write-Log "ОШИБКА: $DpapiFile не найден перед запуском службы"
+        return $false
+    }
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$wc = New-Object Net.WebClient
-try {
+    # Запускаем туннель из .conf.dpapi — так же, как WireGuard GUI:
+    # WireGuard создаёт адаптер, применяет конфиг и полностью синхронизирует таблицу маршрутов Windows
+    Write-Log "  [2/2] Запуск /installtunnelservice `"$DpapiFile`"..."
+    $p = Start-Process $WireGuardExe -ArgumentList "/installtunnelservice `"$DpapiFile`"" -WindowStyle Hidden -Wait -PassThru
+    Write-Log "  [2/2] /installtunnelservice завершён (код: $($p.ExitCode))"
 
-Write-Log "Синхронизация sources.txt с GitHub..."
-try {
-    $TempSources = "$SourcesFile.tmp"
-    # Используем HttpWebRequest с таймаутом 5 сек вместо WebClient
-    # WebClient не имеет таймаута — при недоступности GitHub ждёт десятки секунд
-    $req = [System.Net.HttpWebRequest]::Create($SourcesGitHubURL)
-    $req.Timeout = 5000
-    $req.ReadWriteTimeout = 5000
-    $resp = $req.GetResponse()
-    $stream = $resp.GetResponseStream()
-    $reader = New-Object System.IO.StreamReader($stream)
-    $content = $reader.ReadToEnd()
-    $reader.Close(); $resp.Close()
-    if ($content -and $content.Trim().Length -gt 10) {
-        [System.IO.File]::WriteAllText($TempSources, $content, [System.Text.Encoding]::UTF8)
-        Move-Item $TempSources $SourcesFile -Force
-        Write-Log "sources.txt обновлён с GitHub"
+    Write-Log "  [2/2] Ждём подтверждения от wg show..."
+    $running = $false
+    for ($i = 1; $i -le 30; $i++) {
+        Start-Sleep -Seconds 1
+        if (Test-TunnelActive -Name $TunnelName) {
+            Write-Log "  [2/2] wg show: туннель активен (через $i сек) — OK"
+            $running = $true
+            break
+        }
+        Write-Log "  [2/2] Ожидание туннеля... $i/30"
+    }
+    if (-not $running) {
+        Write-Log "ОШИБКА: туннель $TunnelName не появился в wg show за 30 сек"
+        Show-Error "WireGuard туннель $TunnelName не запустился.`nПроверьте warp.log для деталей."
+        return $false
+    }
+
+    # Проверяем количество применённых маршрутов в драйвере и в Windows
+    $wgAllowed = & $WgExe show $TunnelName allowed-ips 2>&1
+    $wgCount = 0
+    if ($LASTEXITCODE -eq 0) {
+        foreach ($l in $wgAllowed) {
+            foreach ($tok in ($l.Trim() -split '\s+')) {
+                if ($tok -match '^\d+\.\d+\.\d+\.\d+/\d+$') { $wgCount++ }
+            }
+        }
+    }
+    $osRouteCount = -1
+    if (Get-Command Get-NetRoute -ErrorAction SilentlyContinue) {
+        # WireGuard добавляет маршруты в таблицу Windows асинхронно за 1-2 сек
+        for ($r = 1; $r -le 5; $r++) {
+            $osRoutes = @(Get-NetRoute -InterfaceAlias $TunnelName -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+            $osRouteCount = $osRoutes.Count
+            if ($osRouteCount -ge $wgCount -and $wgCount -gt 0) { break }
+            Start-Sleep -Seconds 1
+        }
+    }
+    if ($osRouteCount -ge 0) {
+        Write-Log "  [2/2] Проверка маршрутов: wg allowed-ips=$wgCount | Windows routes=$osRouteCount"
     } else {
-        Write-Log "sources.txt с GitHub пустой — используем локальный"
+        Write-Log "  [2/2] Проверка маршрутов: wg allowed-ips=$wgCount"
     }
-} catch {
-    Write-Log "Не удалось скачать sources.txt с GitHub (таймаут 5 сек): $_ — используем локальный"
+    return $true
 }
-
-if (-not (Test-Path $SourcesFile)) {
-    Write-Log "sources.txt не найден — скачиваем принудительно (без таймаута)..."
-    try {
-        $wc.DownloadFile($SourcesGitHubURL, $SourcesFile)
-        Write-Log "sources.txt скачан с GitHub"
-    } catch {
-        Write-Log "ОШИБКА: не удалось скачать sources.txt: $_"
-        Show-Error "Файл sources.txt не найден и не удалось скачать с GitHub.`nПроверьте интернет или создайте файл вручную:`n$SourcesFile"
-        $mutex.ReleaseMutex()
-        exit
-    }
-}
-
-$RU_List_URLs = Get-Content $SourcesFile |
-    Where-Object { $_.Trim() -ne "" -and -not $_.TrimStart().StartsWith("#") }
-
-if (-not $RU_List_URLs) {
-    Write-Log "ОШИБКА: sources.txt не содержит ни одного URL"
-    Show-Error "Файл sources.txt пуст или содержит только комментарии:`n$SourcesFile"
-    $mutex.ReleaseMutex()
-    exit
-}
-
-Write-Log "Источников в sources.txt: $($RU_List_URLs.Count)"
-
-# ==============================
-# ШАГ 4: Скачивание RU списка
-# ==============================
-
-$dlSuccess = $false
 
 function Get-RuList {
     param([string[]]$Urls)
-    foreach ($url in $Urls) {
+    foreach ($rawUrl in $Urls) {
+        $url = $rawUrl.Trim()
+        if (-not $url) { continue }
         try {
             Write-Log "Скачивание RU списка: $url"
-            $wc.DownloadFile($url, $TempRU)
-            if ((Test-Path $TempRU) -and (Get-Item $TempRU).Length -gt 1000) {
-                Write-Log "RU список скачан ($([Math]::Round((Get-Item $TempRU).Length/1KB)) КБ)"
+            $content = Invoke-DownloadText -Url $url -TimeoutMs 20000
+            if (-not $content -or $content.Length -lt 1000) {
+                Write-Log "Ответ слишком короткий: $url"
+                continue
+            }
+            [System.IO.File]::WriteAllText($TempRU, $content, [System.Text.Encoding]::ASCII)
+            $validCidrs = @(Get-ValidIpv4Cidrs -FilePath $TempRU)
+            if ($validCidrs.Count -ge $MinCidrCount) {
+                $sizeKb = [Math]::Round((Get-Item $TempRU).Length / 1KB)
+                Write-Log "RU список скачан ($sizeKb КБ, $($validCidrs.Count) корректных CIDR)"
                 return $true
             }
+            Write-Log "Источник вернул некорректные данные ($($validCidrs.Count) CIDR < $MinCidrCount): $url"
         } catch {
             Write-Log "Недоступен: $url — $_"
         }
@@ -306,233 +436,322 @@ function Get-RuList {
     return $false
 }
 
-$dlSuccess = Get-RuList $RU_List_URLs
+# ==============================
+# ОСНОВНОЙ БЛОК (с защитой мьютекса)
+# ==============================
 
-if (-not $dlSuccess) {
-    Write-Log "Все источники недоступны — принудительно обновляем sources.txt с GitHub (без таймаута)..."
+Write-Log "=== Запуск Update-Warp-RU ==="
+
+$mutexName = "Global\WireGuardWarpRU"
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
+$mutexAcquired = $false
+
+try {
     try {
-        $TempSources = "$SourcesFile.tmp"
-        $wc.DownloadFile($SourcesGitHubURL, $TempSources)
-        if ((Test-Path $TempSources) -and (Get-Item $TempSources).Length -gt 10) {
-            Move-Item $TempSources $SourcesFile -Force
-            Write-Log "sources.txt принудительно обновлён — повторяем попытку скачивания"
-            $RU_List_URLs = Get-Content $SourcesFile |
-                Where-Object { $_.Trim() -ne "" -and -not $_.TrimStart().StartsWith("#") }
-            $dlSuccess = Get-RuList $RU_List_URLs
+        $mutexAcquired = $mutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        Write-Log "Предыдущая копия завершилась аварийно (AbandonedMutex) — продолжаем"
+        $mutexAcquired = $true
+    }
+
+    if (-not $mutexAcquired) {
+        Write-Log "Другая копия скрипта уже выполняется — выходим"
+        exit 0
+    }
+
+    # ==============================
+    # ШАГ 1: Проверка предусловий
+    # ==============================
+
+    if (-not (Test-Path $WireGuardExe) -or -not (Test-Path $WgExe)) {
+        Write-Log "ОШИБКА: WireGuard не установлен: $WireGuardExe"
+        Show-Error "WireGuard не установлен.`nЗапустите install.cmd для первоначальной настройки."
+        exit 1
+    }
+
+    if (-not (Test-Path $BaseConf)) {
+        Write-Log "ОШИБКА: Базовый конфиг не найден: $BaseConf"
+        Show-Error "Базовый конфиг не найден:`n$BaseConf`n`nЗапустите install.cmd для первоначальной настройки."
+        exit 1
+    }
+
+    # Проверка туннеля при каждом запуске — независимо от даты.
+    # Обновление баз из интернета — только раз в сутки.
+    $today = (Get-Date).ToString("yyyy-MM-dd")
+    $SkipUpdate = $false
+
+    $tunnelUpNow = Test-TunnelActive -Name $TunnelName
+    $altTunnelUpNow = Test-TunnelActive -Name $AltTunnelName
+
+    if (Test-Path $LastRunFile) {
+        $lastRunRaw = Get-Content -Path $LastRunFile -Raw -ErrorAction SilentlyContinue
+        $lastRun = if ($lastRunRaw) { $lastRunRaw.Trim() } else { "" }
+        if ($lastRun -eq $today) {
+            if ($tunnelUpNow) {
+                Write-Log "Скрипт уже выполнялся сегодня, туннель $TunnelName запущен — выходим"
+                exit 0
+            } elseif ($altTunnelUpNow) {
+                Write-Log "Скрипт уже выполнялся сегодня, активен туннель $AltTunnelName — не запускаем $TunnelName"
+                exit 0
+            } else {
+                Write-Log "Скрипт уже выполнялся сегодня, но туннель не запущен — восстанавливаем"
+                $SkipUpdate = $true
+            }
+        }
+    }
+
+    if (-not (Ensure-WireGuardManager)) {
+        exit 1
+    }
+
+    Write-Log "Предусловия OK"
+
+    # Если туннель упал, а обновление баз уже было сегодня — сразу запускаем туннель
+    if ($SkipUpdate) {
+        Write-Log "Режим восстановления: пропускаем обновление баз, запускаем туннель"
+        $needDpapi = -not (Test-Path $DpapiFile)
+        if ($needDpapi) {
+            if (-not (Test-Path $FinalConf)) {
+                if (Test-Path $LastRU) {
+                    if (-not (Build-Config -SourceListPath $LastRU -OutputPath $FinalConf)) {
+                        Show-Error "Не удалось собрать конфиг из ru-last.txt.`nЗапустите run-update.cmd для полного обновления."
+                        exit 1
+                    }
+                } else {
+                    Write-Log "ОШИБКА: нет ни dpapi, ни warp-ru.conf, ни ru-last.txt — невозможно восстановить туннель без обновления"
+                    Show-Error "Туннель не установлен и конфиг отсутствует.`nЗапустите run-update.cmd для полного обновления."
+                    exit 1
+                }
+            }
+            if (-not (Sync-DpapiConfig -SourceConfPath $FinalConf -ForceReplace $true)) {
+                exit 1
+            }
+        }
+        if (-not (Start-TunnelService)) {
+            exit 1
+        }
+        Write-Log "Туннель восстановлен — OK"
+        exit 0
+    }
+
+    # ==============================
+    # ШАГ 2: Ожидание интернета
+    # ==============================
+
+    $internetWait = 0
+    while (-not (Test-InternetAvailable)) {
+        if ($internetWait -ge 300) {
+            Write-Log "Интернет не появился за 5 минут — выходим"
+            exit 1
+        }
+        Write-Log "Нет интернета, ждём... ($internetWait сек)"
+        Start-Sleep -Seconds 5
+        $internetWait += 5
+    }
+
+    Write-Log "Интернет доступен"
+
+    # ==============================
+    # ШАГ 3: Синхронизация sources.txt с GitHub
+    # ==============================
+
+    Write-Log "Синхронизация sources.txt с GitHub..."
+    try {
+        $content = Invoke-DownloadText -Url $SourcesGitHubURL -TimeoutMs 5000
+        if ($content -and $content.Trim().Length -gt 10) {
+            $TempSources = "$SourcesFile.tmp"
+            [System.IO.File]::WriteAllText($TempSources, $content, [System.Text.Encoding]::UTF8)
+            Move-Item -Path $TempSources -Destination $SourcesFile -Force
+            Write-Log "sources.txt обновлён с GitHub"
         } else {
-            Remove-Item $TempSources -Force -ErrorAction SilentlyContinue
-            Write-Log "sources.txt с GitHub пустой"
+            Write-Log "sources.txt с GitHub пустой — используем локальный"
         }
     } catch {
-        Write-Log "Не удалось обновить sources.txt с GitHub: $_"
+        Write-Log "Не удалось скачать sources.txt с GitHub (таймаут 5 сек): $_ — используем локальный"
     }
-}
 
-if (-not $dlSuccess) {
-    Write-Log "Все источники RU списка недоступны даже после обновления sources.txt"
-    Remove-Item $TempRU -Force -ErrorAction SilentlyContinue
-    Show-Error "Не удалось скачать RU список ни с одного источника.`nПроверьте интернет."
-    $mutex.ReleaseMutex()
-    exit
-}
-} finally {
-    $wc.Dispose()
-}
-
-# ==============================
-# ШАГ 5: Сравнение с предыдущим списком
-# ==============================
-
-$ListChanged = $true
-
-if (Test-Path $LastRU) {
-    if ((Get-FileHash $TempRU).Hash -eq (Get-FileHash $LastRU).Hash) {
-        $ListChanged = $false
-        Write-Log "RU список не изменился"
-    } else {
-        Write-Log "RU список изменился — требуется обновление конфига"
-    }
-} else {
-    Write-Log "ru-last.txt не найден — первый запуск, формируем конфиг"
-}
-
-# ==============================
-# ШАГ 6: Статус туннеля
-# ==============================
-
-# TunnelInstalled — наличие dpapi файла (туннель зарегистрирован в WireGuard)
-$TunnelInstalled = (Test-Path $DpapiFile)
-
-# TunnelRunning — прямой запрос к WireGuard: wg show вернёт exitcode=0 только если интерфейс активен
-$wgShowOut = & $WgExe show $TunnelName 2>&1
-$TunnelRunning = ($LASTEXITCODE -eq 0 -and ($wgShowOut -match "interface"))
-
-Write-Log "Туннель установлен: $TunnelInstalled | Запущен: $TunnelRunning"
-if ($TunnelRunning) { Write-Log "wg show: $($wgShowOut[0])" }
-
-# ==============================
-# Вспомогательные функции
-# ==============================
-
-function Build-Config {
-    Write-Log "Генерация $FinalConf..."
-    $RU_IPs = Get-Content $LastRU | Where-Object { $_ -match "^\d+\.\d+\.\d+\.\d+/\d+$" }
-    # Извлекаем DNS IPv4 адреса из warp-base.conf и добавляем как /32 в начало AllowedIPs
-    # Без этого DNS-трафик идёт мимо туннеля и VPN не работает без ручной смены DNS
-    $DnsIPs = @()
-    $dnsLine = (Get-Content $BaseConf | Where-Object { $_ -match "^\s*DNS\s*=" } | Select-Object -First 1)
-    if ($dnsLine) {
-        $dnsLine -replace "^\s*DNS\s*=\s*", "" -split "," | ForEach-Object {
-            $addr = $_.Trim()
-            if ($addr -match "^\d+\.\d+\.\d+\.\d+$") { $DnsIPs += "$addr/32" }
-        }
-    }
-    if ($DnsIPs.Count -gt 0) { Write-Log "DNS в AllowedIPs: $($DnsIPs -join ', ')" }
-    $AllowedLine = "AllowedIPs = " + (($DnsIPs + $RU_IPs) -join ", ")
-    # Читаем warp-base.conf, вставляем AllowedIPs и PersistentKeepalive внутрь секции [Peer]
-    $lines = Get-Content $BaseConf
-    $out = @()
-    $peerSeen = $false
-    $peerDone = $false
-    foreach ($line in $lines) {
-        $t = $line.Trim()
-        if ($t -eq "[Peer]") { $peerSeen = $true }
-        # Пропускаем старые AllowedIPs и PersistentKeepalive
-        if ($t -match "^AllowedIPs|^PersistentKeepalive") { continue }
-        # Перед следующей секцией после [Peer] вставляем наши строки
-        if ($peerSeen -and -not $peerDone -and $t -match "^\[" -and $t -ne "[Peer]") {
-            $out += $AllowedLine
-            $out += "PersistentKeepalive = 25"
-            $peerDone = $true
-        }
-        $out += $line
-    }
-    # Если [Peer] последняя секция в файле
-    if ($peerSeen -and -not $peerDone) {
-        $out += $AllowedLine
-        $out += "PersistentKeepalive = 25"
-    }
-    if (-not $RU_IPs -or $RU_IPs.Count -eq 0) {
-        Write-Log "ОШИБКА: ru-last.txt не содержит корректных CIDR-блоков"
-        Show-Error "Файл ru-last.txt пуст или повреждён.`nУдалите его и запустите скрипт повторно."
-        $mutex.ReleaseMutex()
-        exit
-    }
-    $out | Set-Content $FinalConf -Encoding ASCII
-    Write-Log "Конфиг сгенерирован: $($RU_IPs.Count) блоков"
-}
-
-function Install-Tunnel {
-    $ConfDest = "$ConfigsDir\warp-ru.conf"
-
-    if ($TunnelInstalled) {
-        # Туннель уже зарегистрирован — .dpapi существует.
-        # Не трогаем папку Configurations, просто запускаем через /installtunnelservice
-        Write-Log "  [1/2] Туннель уже установлен (dpapi есть) — пропускаем копирование конфига"
-    } else {
-        # Первая установка — копируем .conf, ждём шифрования Manager-ом
-        Write-Log "  [1/2] Копируем конфиг в $ConfigsDir..."
-        Copy-Item $FinalConf $ConfDest -Force
-        Start-Sleep -Milliseconds 500
-
-        Write-Log "  [1/2] Ждём шифрования конфига WireGuard Manager-ом..."
-        $encrypted = $false
-        for ($i = 1; $i -le 30; $i++) {
-            Start-Sleep -Seconds 1
-            $dpapiExists = Test-Path $DpapiFile
-            $confExists  = Test-Path $ConfDest
-            if ($dpapiExists -and -not $confExists) {
-                Write-Log "  [1/2] Конфиг зашифрован (через $i сек) — OK"
-                $encrypted = $true
-                break
+    if (-not (Test-Path $SourcesFile)) {
+        Write-Log "sources.txt не найден — скачиваем принудительно (таймаут 20 сек)..."
+        try {
+            $content = Invoke-DownloadText -Url $SourcesGitHubURL -TimeoutMs 20000
+            if ($content -and $content.Trim().Length -gt 10) {
+                [System.IO.File]::WriteAllText($SourcesFile, $content, [System.Text.Encoding]::UTF8)
+                Write-Log "sources.txt скачан с GitHub"
+            } else {
+                throw "Получен пустой файл sources.txt"
             }
-            Write-Log "  [1/2] Ожидание... $i/30 (dpapi=$dpapiExists, conf=$confExists)"
-        }
-        if (-not $encrypted) {
-            Write-Log "ОШИБКА: Manager не зашифровал конфиг за 30 сек"
-            Show-Error "WireGuard Manager не обработал конфиг.`nПроверьте что служба WireGuardManager запущена."
-            $mutex.ReleaseMutex()
-            exit
+        } catch {
+            Write-Log "ОШИБКА: не удалось скачать sources.txt: $_"
+            Show-Error "Файл sources.txt не найден и не удалось скачать с GitHub.`nПроверьте интернет или создайте файл вручную:`n$SourcesFile"
+            exit 1
         }
     }
 
-    # Запускаем туннель и ждём подтверждения от wg show
-    Write-Log "  [2/2] Команда /installtunnelservice..."
-    Start-Process $WireGuardExe -ArgumentList "/installtunnelservice `"$FinalConf`"" -WindowStyle Hidden -Wait
+    $RU_List_URLs = @(Get-Content -Path $SourcesFile -Encoding UTF8 |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne "" -and -not $_.StartsWith("#") })
 
-    Write-Log "  [2/2] Ждём подтверждения от wg show..."
-    $running = $false
-    for ($i = 1; $i -le 30; $i++) {
-        Start-Sleep -Seconds 1
-        $wgCheck = & $WgExe show $TunnelName 2>&1
-        if ($LASTEXITCODE -eq 0 -and ($wgCheck -match "interface")) {
-            Write-Log "  [2/2] wg show: туннель активен (через $i сек) — OK"
-            $running = $true
-            break
-        }
-        Write-Log "  [2/2] Ожидание... $i/30"
-    }
-    if (-not $running) {
-        Write-Log "ОШИБКА: туннель не появился в wg show за 30 сек"
-        Show-Error "WireGuard туннель не запустился.`nПроверьте warp.log для деталей."
-        $mutex.ReleaseMutex()
-        exit
-    }
-}
-
-# ==============================
-# ШАГ 7: Основная логика
-# ==============================
-
-if (-not $ListChanged) {
-
-    # --- Список не изменился ---
-    Remove-Item $TempRU -Force -ErrorAction SilentlyContinue
-
-    if ($TunnelRunning -and $TunnelInstalled) {
-        Exit-Success "Туннель установлен, запущен, список актуален — выходим"
+    if ($RU_List_URLs.Count -eq 0) {
+        Write-Log "ОШИБКА: sources.txt не содержит ни одного URL"
+        Show-Error "Файл sources.txt пуст или содержит только комментарии:`n$SourcesFile"
+        exit 1
     }
 
-    # Туннель не запущен или не установлен — запускаем/устанавливаем
-    Write-Log "Туннель не запущен или не установлен — запускаем"
-    if (-not (Test-Path $FinalConf)) { Build-Config }
-    Install-Tunnel
-    Exit-Success "Туннель запущен — OK"
+    Write-Log "Источников в sources.txt: $($RU_List_URLs.Count)"
 
-} else {
+    # ==============================
+    # ШАГ 4: Скачивание RU списка
+    # ==============================
 
-    # --- Список изменился (или первый запуск) ---
+    $dlSuccess = Get-RuList -Urls $RU_List_URLs
 
-    Copy-Item $TempRU $LastRU -Force
-    Remove-Item $TempRU -Force -ErrorAction SilentlyContinue
-    Write-Log "ru-last.txt обновлён"
-
-    Build-Config
-
-    if ($TunnelRunning -and $TunnelInstalled) {
-        # Туннель установлен и работает — применяем новый конфиг без остановки через syncconf
-        # syncconf принимает только секцию [Peer] — без [Interface]
-        Write-Log "Туннель запущен — применяем через wg syncconf..."
-        $peerLines = @()
-        $inPeer = $false
-        foreach ($line in (Get-Content $FinalConf)) {
-            if ($line.Trim() -eq "[Peer]") { $inPeer = $true }
-            if ($inPeer) { $peerLines += $line }
+    if (-not $dlSuccess) {
+        Write-Log "Все источники недоступны — принудительно обновляем sources.txt с GitHub (таймаут 20 сек)..."
+        try {
+            $content = Invoke-DownloadText -Url $SourcesGitHubURL -TimeoutMs 20000
+            if ($content -and $content.Trim().Length -gt 10) {
+                $TempSources = "$SourcesFile.tmp"
+                [System.IO.File]::WriteAllText($TempSources, $content, [System.Text.Encoding]::UTF8)
+                Move-Item -Path $TempSources -Destination $SourcesFile -Force
+                Write-Log "sources.txt принудительно обновлён — повторяем попытку скачивания"
+                $RU_List_URLs = @(Get-Content -Path $SourcesFile -Encoding UTF8 |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { $_ -ne "" -and -not $_.StartsWith("#") })
+                $dlSuccess = Get-RuList -Urls $RU_List_URLs
+            } else {
+                Write-Log "sources.txt с GitHub пустой"
+            }
+        } catch {
+            Write-Log "Не удалось обновить sources.txt с GitHub: $_"
         }
-        $peerLines | Set-Content $PeerConf -Encoding ASCII
-        Write-Log "Peer-конфиг сформирован: $($peerLines.Count) строк"
-        $result = & $WgExe syncconf $TunnelName "$PeerConf" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Log "ОШИБКА wg syncconf: $result"
-            Show-Error "Не удалось применить новый конфиг через wg syncconf.`n$result"
-            $mutex.ReleaseMutex()
-            exit
+    }
+
+    if (-not $dlSuccess) {
+        Write-Log "Все источники RU списка недоступны даже после обновления sources.txt"
+        Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+        Show-Error "Не удалось скачать RU список ни с одного источника.`nПроверьте интернет."
+        exit 1
+    }
+
+    # ==============================
+    # ШАГ 5: Сравнение с предыдущим списком и базовым конфигом
+    # ==============================
+
+    $ListChanged = $true
+    if (Test-Path $LastRU) {
+        if ((Get-FileHash -Path $TempRU).Hash -eq (Get-FileHash -Path $LastRU).Hash) {
+            $ListChanged = $false
+            Write-Log "RU список не изменился"
+        } else {
+            Write-Log "RU список изменился — требуется обновление конфига"
         }
-        Exit-Success "wg syncconf выполнен — OK"
     } else {
-        # Туннель не запущен — устанавливаем с новым конфигом
-        Write-Log "Туннель не запущен — устанавливаем с новым конфигом"
-        Install-Tunnel
-        Exit-Success "Туннель установлен и запущен с новым конфигом — OK"
+        Write-Log "ru-last.txt не найден — первый запуск, формируем конфиг"
+    }
+
+    $ConfigNeedsRebuild = $false
+    if (-not (Test-Path $FinalConf)) {
+        $ConfigNeedsRebuild = $true
+        Write-Log "warp-ru.conf отсутствует — требуется генерация конфига"
+    } elseif ((Get-Item $BaseConf).LastWriteTimeUtc -gt (Get-Item $FinalConf).LastWriteTimeUtc) {
+        $ConfigNeedsRebuild = $true
+        Write-Log "warp-base.conf обновлён позже warp-ru.conf — требуется пересборка конфига"
+    }
+
+    # ==============================
+    # ШАГ 6: Статус туннелей
+    # ==============================
+
+    $TunnelInstalled  = (Test-Path $DpapiFile)
+    $TunnelRunning    = Test-TunnelActive -Name $TunnelName
+    $AltTunnelRunning = Test-TunnelActive -Name $AltTunnelName
+
+    Write-Log "Туннель $TunnelName установлен: $TunnelInstalled | Запущен: $TunnelRunning | $AltTunnelName запущен: $AltTunnelRunning"
+
+    # ==============================
+    # ШАГ 7: Основная логика
+    # ==============================
+
+    if (-not $ListChanged -and -not $ConfigNeedsRebuild) {
+
+        # --- Список и базовый конфиг не изменились ---
+        Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+
+        if ($AltTunnelRunning -and -not $TunnelRunning) {
+            Exit-Success "Активен альтернативный туннель $AltTunnelName, список актуален — $TunnelName не запускаем"
+        }
+
+        if ($TunnelRunning -and $TunnelInstalled) {
+            Exit-Success "Туннель установлен, запущен, список актуален — выходим"
+        }
+
+        Write-Log "Туннель не запущен или не установлен — запускаем"
+        if (-not $TunnelInstalled) {
+            if (-not (Sync-DpapiConfig -SourceConfPath $FinalConf -ForceReplace $true)) {
+                exit 1
+            }
+        }
+        if (-not (Start-TunnelService)) {
+            exit 1
+        }
+        Exit-Success "Туннель запущен — OK"
+
+    } else {
+
+        # --- Список изменился (или первый запуск / изменился warp-base.conf) ---
+        # Сначала собираем и проверяем новый конфиг из $TempRU, НЕ перезаписывая $LastRU до успешного применения
+        if (-not (Build-Config -SourceListPath $TempRU -OutputPath $FinalConf)) {
+            Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+            Show-Error "Не удалось сформировать конфиг $FinalConf.`nПроверьте warp.log для деталей."
+            exit 1
+        }
+
+        if ($AltTunnelRunning -and -not $TunnelRunning) {
+            # Пользователь вручную переключился на warp-Inet — обновляем warp-ru.conf.dpapi в фоне, не запуская warp-ru
+            Write-Log "Активен $AltTunnelName — обновляем dpapi для $TunnelName в фоне без запуска туннеля"
+            if (-not (Sync-DpapiConfig -SourceConfPath $FinalConf -ForceReplace $true)) {
+                Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+                exit 1
+            }
+            Move-Item -Path $TempRU -Destination $LastRU -Force
+            Write-Log "ru-last.txt обновлён"
+            Exit-Success "Конфиг и dpapi для $TunnelName обновлены в фоне (активен $AltTunnelName) — OK"
+        }
+
+        # На Windows wg syncconf НЕ обновляет таблицу маршрутов Windows и .conf.dpapi.
+        # Единственно корректный способ применить новый список AllowedIPs:
+        # 1) остановить службу туннеля (очищает старые маршруты Windows),
+        # 2) заменить .conf.dpapi через WireGuardManager (синхронизирует GUI),
+        # 3) запустить службу из нового .conf.dpapi (применяет драйвер и все новые маршруты Windows).
+        Write-Log "Применяем обновлённую конфигурацию WireGuard (переустановка службы + обновление dpapi)..."
+
+        if (-not (Stop-TunnelService)) {
+            Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+            Show-Error "Не удалось остановить туннель $TunnelName для обновления конфигурации.`nПроверьте warp.log."
+            exit 1
+        }
+
+        if (-not (Sync-DpapiConfig -SourceConfPath $FinalConf -ForceReplace $true)) {
+            Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+            exit 1
+        }
+
+        if (-not (Start-TunnelService)) {
+            Remove-Item -Path $TempRU -Force -ErrorAction SilentlyContinue
+            exit 1
+        }
+
+        # Сохраняем ru-last.txt только ПОСЛЕ успешного применения конфига
+        Move-Item -Path $TempRU -Destination $LastRU -Force
+        Write-Log "ru-last.txt обновлён"
+        Exit-Success "Конфиг, dpapi и маршруты туннеля $TunnelName успешно обновлены — OK"
+    }
+
+} finally {
+    if ($mutexAcquired) {
+        try { $mutex.ReleaseMutex() } catch {}
+    }
+    if ($mutex) {
+        $mutex.Dispose()
     }
 }

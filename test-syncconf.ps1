@@ -1,7 +1,7 @@
-# test-syncconf.ps1
-# Тест: принудительное обновление конфига через wg syncconf
-# Извлекает AllowedIPs из warp-base.conf и применяет их к работающему туннелю
-# Используется для проверки что syncconf реально срабатывает
+﻿# test-syncconf.ps1
+# ВНИМАНИЕ: диагностический скрипт. Основной Update-Warp-RU.ps1 больше НЕ использует wg syncconf,
+# так как на Windows wg syncconf обновляет только драйвер и НЕ обновляет таблицу маршрутов Windows и .conf.dpapi.
+# Извлекает AllowedIPs из warp-base.conf и применяет их к работающему туннелю через wg syncconf.
 
 $ProjectDir = "C:\WireGuardProject"
 $BaseConf   = "$ProjectDir\warp-base.conf"

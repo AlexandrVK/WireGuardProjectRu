@@ -6,8 +6,24 @@ $ErrorActionPreference = "Stop"
 
 Add-Type -AssemblyName System.Windows.Forms
 
+# Проверка прав администратора
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+if (-not $isAdmin) {
+    [System.Windows.Forms.MessageBox]::Show(
+        "Скрипт установки требует прав администратора.`nЗапустите install.cmd от имени администратора.",
+        "Требуются права администратора",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+    exit 1
+}
+
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
 $confirm = [System.Windows.Forms.MessageBox]::Show(
-    "Установить WireGuard WARP-RU?`n`nБудет выполнено:`n• Установка WireGuard (если не установлен)`n• Регистрация аккаунта Cloudflare WARP`n• Копирование файлов в C:\WireGuardProject\`n• Создание задачи планировщика задач",
+    "Установить WireGuard WARP-RU?`n`nБудет выполнено:`n• Установка WireGuard (если не установлен)`n• Регистрация аккаунта Cloudflare WARP`n• Создание конфига warp-Inet.conf (полный WARP) и добавление в WireGuard`n• Копирование файлов в C:\WireGuardProject\`n• Создание задачи планировщика задач и запуск warp-ru",
     "Установка WARP-RU",
     [System.Windows.Forms.MessageBoxButtons]::YesNo,
     [System.Windows.Forms.MessageBoxIcon]::Question,
@@ -15,7 +31,7 @@ $confirm = [System.Windows.Forms.MessageBox]::Show(
 )
 if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
     Write-Host "Отменено пользователем"
-    exit
+    exit 0
 }
 
 # ==============================
@@ -35,13 +51,22 @@ if ($PSScriptRoot -and (Test-Path $PSScriptRoot)) {
 $TaskName           = "WireGuard-WARP-RU"
 $BaseDir            = "C:\WireGuardProject"
 $LogFile            = "$BaseDir\install.log"
-$WireGuardExe       = "C:\Program Files\WireGuard\wireguard.exe"
+$ProgramFiles64     = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$WGDir              = "$ProgramFiles64\WireGuard"
+$ConfigsDir         = "$WGDir\Data\Configurations"
+$WireGuardExe       = "$WGDir\wireguard.exe"
+$WgExe              = "$WGDir\wg.exe"
 $WireGuardInstaller = "$BaseDir\wireguard-installer.msi"
 $WgcfExe            = "$BaseDir\wgcf.exe"
 $BaseConf           = "$BaseDir\warp-base.conf"
+$InetTunnelName     = "warp-Inet"
+$InetConf           = "$BaseDir\$InetTunnelName.conf"
+$InetDpapiFile      = "$ConfigsDir\$InetTunnelName.conf.dpapi"
 $ScriptDest         = "$BaseDir\Update-Warp-RU.ps1"
+
 # Определяем архитектуру для выбора правильного MSI
-$arch = (Get-WmiObject Win32_OperatingSystem).OSArchitecture
+$arch = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).OSArchitecture
+if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 if ($arch -like "*ARM*") {
     $WGUrl = "https://download.wireguard.com/windows-client/wireguard-arm64-0.5.3.msi"
 } elseif ([Environment]::Is64BitOperatingSystem) {
@@ -52,24 +77,158 @@ if ($arch -like "*ARM*") {
 $WgcfApiUrl         = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
 
 # ==============================
-# Логирование
+# Вспомогательные функции
 # ==============================
 
 function Write-Log {
     param([string]$Text, [string]$Level = "INFO")
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Level] $Text"
     Write-Host $line
-    Add-Content $LogFile $line -ErrorAction SilentlyContinue
+    if (Test-Path $BaseDir) {
+        Add-Content -Path $LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
 }
 
-Write-Log "=== Начало установки ==="
-Write-Log "Папка скриптов: $ScriptDir"
+function Download-FileSafe {
+    param([string]$Url, [string]$Destination)
+    $wc = New-Object System.Net.WebClient
+    try {
+        $wc.Headers.Add("User-Agent", "WireGuardProjectRu")
+        $wc.DownloadFile($Url, $Destination)
+        return (Test-Path $Destination)
+    } catch {
+        Write-Log "Ошибка скачивания $Url : $_" "ERROR"
+        return $false
+    } finally {
+        $wc.Dispose()
+    }
+}
+
+function Build-WarpInetConfig {
+    param(
+        [string]$SourceBaseConf,
+        [string]$DestinationConf
+    )
+    $lines = @(Get-Content -Path $SourceBaseConf -ErrorAction Stop)
+    $hasInterface = $false
+    $hasPeer = $false
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if ($t -eq "[Interface]") { $hasInterface = $true }
+        if ($t -eq "[Peer]")      { $hasPeer = $true }
+    }
+    if (-not $hasInterface -or -not $hasPeer) {
+        throw "Файл $SourceBaseConf не содержит секции [Interface] или [Peer]"
+    }
+
+    $inetAllowed = "AllowedIPs = 0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1"
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    $inPeer = $false
+    $peerDone = $false
+
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if ($t -eq "[Peer]") {
+            $inPeer = $true
+            $out.Add($line)
+            continue
+        }
+        if ($inPeer -and $t -match '^\[') {
+            if (-not $peerDone) {
+                $out.Add($inetAllowed)
+                $peerDone = $true
+            }
+            $inPeer = $false
+        }
+        if ($inPeer -and $t -match '^AllowedIPs\s*=') {
+            continue
+        }
+        $out.Add($line)
+    }
+    if ($inPeer -and -not $peerDone) {
+        $out.Add($inetAllowed)
+    }
+
+    $tmpOut = "$DestinationConf.tmp"
+    $out.ToArray() | Set-Content -Path $tmpOut -Encoding ASCII
+    Move-Item -Path $tmpOut -Destination $DestinationConf -Force
+}
+
+function Register-TunnelInWireGuard {
+    param(
+        [string]$TunnelName,
+        [string]$SourceConfPath,
+        [string]$TargetDpapiPath
+    )
+    # Проверяем WireGuardManager — нужен для шифрования .conf в .dpapi и отображения туннеля в списке GUI
+    $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+    if (-not $mgr) {
+        Write-Log "WireGuardManager не зарегистрирован — регистрируем..."
+        $p = Start-Process $WireGuardExe -ArgumentList "/installmanagerservice" -WindowStyle Hidden -Wait -PassThru
+        Write-Log "/installmanagerservice завершён (код: $($p.ExitCode))"
+        Start-Sleep -Seconds 2
+        $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+    }
+    if ($mgr -and $mgr.Status -ne "Running") {
+        Write-Log "WireGuardManager остановлен — запускаем..."
+        Start-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $mgr = Get-Service -Name "WireGuardManager" -ErrorAction SilentlyContinue
+    }
+    if (-not $mgr -or $mgr.Status -ne "Running") {
+        Write-Log "Не удалось запустить службу WireGuardManager для добавления $TunnelName" "WARN"
+        return $false
+    }
+
+    if (-not (Test-Path $ConfigsDir)) {
+        New-Item -ItemType Directory -Path $ConfigsDir -Force | Out-Null
+    }
+
+    # Если туннель уже активен прямо сейчас — не перезаписываем его dpapi чтобы не оборвать соединение
+    if (Test-Path $WgExe) {
+        $wgOut = & $WgExe show $TunnelName 2>&1
+        if ($LASTEXITCODE -eq 0 -and (($wgOut -join "`n") -match "interface:")) {
+            Write-Log "Туннель $TunnelName уже активен — пропускаем перезапись dpapi"
+            return $true
+        }
+    }
+
+    $confDest = "$ConfigsDir\$TunnelName.conf"
+    if (Test-Path $TargetDpapiPath) {
+        Remove-Item -Path $TargetDpapiPath -Force -ErrorAction Stop
+    }
+    if (Test-Path $confDest) {
+        Remove-Item -Path $confDest -Force -ErrorAction SilentlyContinue
+    }
+
+    Copy-Item -Path $SourceConfPath -Destination $confDest -Force
+    Write-Log "Ожидаем шифрования $TunnelName.conf службой WireGuardManager..."
+    for ($i = 1; $i -le 30; $i++) {
+        Start-Sleep -Seconds 1
+        $dpapiExists = Test-Path $TargetDpapiPath
+        $confExists  = Test-Path $confDest
+        if ($dpapiExists -and -not $confExists) {
+            Write-Log "Туннель $TunnelName добавлен в список WireGuard (через $i сек) — OK"
+            return $true
+        }
+        if ($i -eq 10 -and $confExists) {
+            Write-Log "Перезапускаем WireGuardManager для подхвата $TunnelName.conf..." "WARN"
+            Restart-Service -Name "WireGuardManager" -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Remove-Item -Path $confDest -Force -ErrorAction SilentlyContinue
+    Write-Log "WireGuardManager не обработал $TunnelName.conf за 30 сек" "WARN"
+    return $false
+}
 
 # ==============================
 # Создание рабочей папки
 # ==============================
 
 New-Item -ItemType Directory -Force -Path $BaseDir | Out-Null
+Write-Log "=== Начало установки ==="
+Write-Log "Папка скриптов: $ScriptDir"
 Write-Log "Рабочая папка: $BaseDir"
 
 # ==============================
@@ -81,13 +240,8 @@ if (-not (Test-Path $WireGuardExe)) {
 
     if (-not (Test-Path $WireGuardInstaller)) {
         Write-Log "Скачивание: $WGUrl"
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $dlOk = $false
-        try {
-            (New-Object Net.WebClient).DownloadFile($WGUrl, $WireGuardInstaller)
-            $dlOk = $true
-        } catch {}
-        if (-not $dlOk -or -not (Test-Path $WireGuardInstaller)) {
+        $dlOk = Download-FileSafe -Url $WGUrl -Destination $WireGuardInstaller
+        if (-not $dlOk) {
             Write-Log "Ошибка загрузки WireGuard" "ERROR"
             [System.Windows.Forms.MessageBox]::Show(
                 "Не удалось скачать WireGuard.`nСкачайте вручную: https://www.wireguard.com/install/`nи положите в $WireGuardInstaller",
@@ -105,7 +259,7 @@ if (-not (Test-Path $WireGuardExe)) {
 
     # Тихая установка через msiexec — без диалогов, без перезагрузки
     Write-Log "Тихая установка WireGuard (msiexec /quiet)..."
-    $msi = Start-Process "msiexec.exe" -ArgumentList "/i `"$WireGuardInstaller`" /quiet /norestart DO_NOT_LAUNCH=1" -Wait -PassThru -Verb RunAs
+    $msi = Start-Process "msiexec.exe" -ArgumentList "/i `"$WireGuardInstaller`" /quiet /norestart DO_NOT_LAUNCH=1" -Wait -PassThru
     Write-Log "msiexec завершён (код: $($msi.ExitCode))"
 
     if (-not (Test-Path $WireGuardExe)) {
@@ -131,18 +285,20 @@ if (-not (Test-Path $WireGuardExe)) {
 # ==============================
 
 if (Test-Path $BaseConf) {
-    Write-Log "Конфиг уже существует: $BaseConf — пропускаем"
+    Write-Log "Конфиг уже существует: $BaseConf — пропускаем генерацию wgcf"
 } else {
     # Скачиваем wgcf если нет
     if (-not (Test-Path $WgcfExe)) {
         Write-Log "Получение ссылки на wgcf через GitHub API..."
         $WgcfUrl = $null
         try {
-            $release = Invoke-RestMethod -Uri $WgcfApiUrl -Headers @{"User-Agent"="WireGuardProject"} -ErrorAction Stop
+            $release = Invoke-RestMethod -Uri $WgcfApiUrl -Headers @{"User-Agent"="WireGuardProjectRu"} -ErrorAction Stop
             $wgcfArch = if ([Environment]::Is64BitOperatingSystem) { "amd64" } else { "386" }
             $asset = $release.assets | Where-Object { $_.name -like "*windows_$wgcfArch*" } | Select-Object -First 1
             if ($asset) { $WgcfUrl = $asset.browser_download_url }
-        } catch {}
+        } catch {
+            Write-Log "Не удалось получить релиз wgcf через API: $_" "WARN"
+        }
 
         if (-not $WgcfUrl) {
             Write-Log "API недоступен, резервная ссылка v2.2.30" "WARN"
@@ -154,13 +310,8 @@ if (Test-Path $BaseConf) {
         }
         Write-Log "Скачивание wgcf: $WgcfUrl"
 
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $dlOk2 = $false
-        try {
-            (New-Object Net.WebClient).DownloadFile($WgcfUrl, $WgcfExe)
-            $dlOk2 = $true
-        } catch {}
-        if (-not $dlOk2 -or -not (Test-Path $WgcfExe)) {
+        $dlOk2 = Download-FileSafe -Url $WgcfUrl -Destination $WgcfExe
+        if (-not $dlOk2) {
             Write-Log "Ошибка загрузки wgcf" "ERROR"
             [System.Windows.Forms.MessageBox]::Show(
                 "Не удалось скачать wgcf.`nСкачайте вручную: https://github.com/ViRb3/wgcf/releases`nФайл переименуйте в wgcf.exe и положите в $BaseDir",
@@ -177,21 +328,25 @@ if (Test-Path $BaseConf) {
     }
 
     # Регистрация и генерация конфига
-    Write-Log "Регистрация в Cloudflare WARP (wgcf register)..."
     Push-Location $BaseDir
-
     $savedPref = $ErrorActionPreference
     $ErrorActionPreference = "SilentlyContinue"
+    try {
+        if (-not (Test-Path "$BaseDir\wgcf-account.toml")) {
+            Write-Log "Регистрация в Cloudflare WARP (wgcf register)..."
+            cmd /c "`"$WgcfExe`" register --accept-tos > `"$BaseDir\wgcf-register.log`" 2>&1"
+            Write-Log "wgcf register завершён (код: $LASTEXITCODE)"
+        } else {
+            Write-Log "wgcf-account.toml уже существует — пропускаем wgcf register"
+        }
 
-    cmd /c "`"$WgcfExe`" register --accept-tos > `"$BaseDir\wgcf-register.log`" 2>&1"
-    Write-Log "wgcf register завершён (код: $LASTEXITCODE)"
-
-    Write-Log "Генерация конфига (wgcf generate)..."
-    cmd /c "`"$WgcfExe`" generate > `"$BaseDir\wgcf-generate.log`" 2>&1"
-    Write-Log "wgcf generate завершён (код: $LASTEXITCODE)"
-
-    $ErrorActionPreference = $savedPref
-    Pop-Location
+        Write-Log "Генерация конфига (wgcf generate)..."
+        cmd /c "`"$WgcfExe`" generate > `"$BaseDir\wgcf-generate.log`" 2>&1"
+        Write-Log "wgcf generate завершён (код: $LASTEXITCODE)"
+    } finally {
+        $ErrorActionPreference = $savedPref
+        Pop-Location
+    }
 
     $ProfileConf = "$BaseDir\wgcf-profile.conf"
     if (Test-Path $ProfileConf) {
@@ -212,6 +367,30 @@ if (Test-Path $BaseConf) {
 }
 
 # ==============================
+# Создание warp-Inet.conf и добавление в список WireGuard
+# ==============================
+
+Write-Log "Создание конфига $InetConf (полный WARP: 0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1)..."
+try {
+    Build-WarpInetConfig -SourceBaseConf $BaseConf -DestinationConf $InetConf
+    Write-Log "Конфиг создан: $InetConf"
+    $inetRegistered = Register-TunnelInWireGuard -TunnelName $InetTunnelName -SourceConfPath $InetConf -TargetDpapiPath $InetDpapiFile
+    if (-not $inetRegistered) {
+        Write-Log "ВНИМАНИЕ: $InetConf создан, но не удалось автоматически добавить его в список WireGuard" "WARN"
+    }
+} catch {
+    Write-Log "ОШИБКА создания $InetConf : $_" "ERROR"
+    [System.Windows.Forms.MessageBox]::Show(
+        "Не удалось создать $InetConf.`n$_",
+        "Ошибка генерации warp-Inet.conf",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+    pause
+    exit 1
+}
+
+# ==============================
 # Копирование файлов в рабочую папку
 # ==============================
 
@@ -226,6 +405,8 @@ $FilesToCopy = @(
     "run-update.cmd",
     "test-tunnel-status.ps1",
     "test-syncconf.ps1",
+    "test-compare-routes.cmd",
+    "test-compare-routes.ps1",
     "sources.txt"
 )
 
@@ -238,7 +419,7 @@ foreach ($file in $FilesToCopy) {
         continue
     }
     $srcRes = (Resolve-Path $src).Path
-    $dstRes = (Resolve-Path $dst -ErrorAction SilentlyContinue).Path
+    $dstRes = if (Test-Path $dst) { (Resolve-Path $dst).Path } else { $null }
     if ($srcRes -eq $dstRes) {
         if (-not $SameDirMsg) {
             Write-Log "Запуск из рабочей папки — копирование файлов не требуется"
@@ -251,7 +432,8 @@ foreach ($file in $FilesToCopy) {
 }
 
 # Скрываем папку проекта — файлы конфиденциальные (ключи WARP)
-(Get-Item $BaseDir).Attributes = "Hidden"
+$dirItem = Get-Item -Path $BaseDir -Force
+$dirItem.Attributes = $dirItem.Attributes -bor [System.IO.FileAttributes]::Hidden
 Write-Log "Папка $BaseDir скрыта"
 
 # ==============================
@@ -316,9 +498,11 @@ if ($LASTEXITCODE -ne 0) {
         "Не удалось зарегистрировать задачу планировщика.`n$schtResult",
         "Ошибка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error
     ) | Out-Null
-    pause; exit 1
+    pause
+    exit 1
 }
 Write-Log "Задача '$TaskName' зарегистрирована (триггер: сеть EventID=10000, логика раз в сутки — внутри скрипта)"
+
 # Удаляем wgcf.exe если вдруг остался (например при повторном запуске когда конфиг уже был)
 if (Test-Path $WgcfExe) {
     Remove-Item $WgcfExe -Force -ErrorAction SilentlyContinue
@@ -330,15 +514,27 @@ Write-Log "=== Установка завершена ==="
 # Запускаем основной скрипт сразу после установки:
 # обновит sources.txt, скачает RU список, установит и запустит туннель
 Write-Log "Запускаем Update-Warp-RU.ps1 для первоначальной настройки..."
-$updateScript = "C:\WireGuardProject\Update-Warp-RU.ps1"
-Remove-Item "C:\WireGuardProject\ru-last-run.txt" -Force -ErrorAction SilentlyContinue
-Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+$updateScript = "$BaseDir\Update-Warp-RU.ps1"
+Remove-Item "$BaseDir\ru-last-run.txt" -Force -ErrorAction SilentlyContinue
+$updateProc = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
     -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$updateScript`"" `
-    -Wait -WindowStyle Normal
+    -Wait -PassThru -WindowStyle Normal
 
-[System.Windows.Forms.MessageBox]::Show(
-    "Установка завершена успешно!`n`nТуннель warp-ru установлен и запущен.`nПри каждом старте Windows скрипт автоматически обновляет список RU IP и поддерживает туннель активным.`n`nДля принудительного обновления запустите:`nC:\WireGuardProject\run-update.cmd",
-    "Установка завершена",
-    [System.Windows.Forms.MessageBoxButtons]::OK,
-    [System.Windows.Forms.MessageBoxIcon]::Information
-) | Out-Null
+Write-Log "Update-Warp-RU.ps1 завершён (код: $($updateProc.ExitCode))"
+
+if ($updateProc.ExitCode -eq 0) {
+    [System.Windows.Forms.MessageBox]::Show(
+        "Установка завершена успешно!`n`n• Туннель warp-ru установлен и запущен`n• Туннель warp-Inet (весь трафик через WARP) добавлен в список WireGuard`n`nПри каждом подключении к сети скрипт автоматически обновляет список RU IP и поддерживает warp-ru активным.`n`nДля принудительного обновления запустите:`nC:\WireGuardProject\run-update.cmd",
+        "Установка завершена",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+    ) | Out-Null
+} else {
+    [System.Windows.Forms.MessageBox]::Show(
+        "Установка выполнена, но первоначальный запуск warp-ru завершился с ошибкой (код: $($updateProc.ExitCode)).`n`nПроверьте лог:`nC:\WireGuardProject\warp.log`n`nЗатем запустите вручную:`nC:\WireGuardProject\run-update.cmd",
+        "Установка завершена с предупреждением",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+    ) | Out-Null
+    exit 1
+}
